@@ -1,14 +1,36 @@
 from copy import copy
-from enum import Enum, auto
+from enum import Enum, IntEnum, auto
 from itertools import count
+from time import perf_counter
 
 from nanovllm.sampling_params import SamplingParams
+from nanovllm.utils.profiler import Profiler
 
 
-class SequenceStatus(Enum):
+# class SequenceStatus(Enum):
+#     WAITING = auto()
+#     RUNNING = auto()
+#     FINISHED = auto()
+
+
+class SequenceStatus(IntEnum):
+    # DeepInfer csrc/engine/sequence.hpp:30. Order matters: every FINISHED_* comes after RUNNING.
     WAITING = auto()
     RUNNING = auto()
-    FINISHED = auto()
+    FINISHED_STOPPED = auto()
+    FINISHED_LENGTH_CAPPED = auto()
+    FINISHED_ABORTED = auto()
+    FINISHED_IGNORED = auto()
+    FINISHED_PREEMPTED = auto()
+
+
+FINISH_REASONS = {
+    SequenceStatus.FINISHED_STOPPED: "stop",
+    SequenceStatus.FINISHED_LENGTH_CAPPED: "length",
+    SequenceStatus.FINISHED_ABORTED: "abort",
+    SequenceStatus.FINISHED_IGNORED: "prompt_length_exceeded",
+    SequenceStatus.FINISHED_PREEMPTED: "insufficient_system_resource",
+}
 
 
 class Sequence:
@@ -16,6 +38,10 @@ class Sequence:
     counter = count()
 
     def __init__(self, token_ids: list[int], sampling_params = SamplingParams()):
+
+        self.profiler = Profiler()
+
+
         self.seq_id = next(Sequence.counter)
         self.status = SequenceStatus.WAITING
         self.token_ids = copy(token_ids)
@@ -30,6 +56,14 @@ class Sequence:
         self.max_tokens = sampling_params.max_tokens
         self.ignore_eos = sampling_params.ignore_eos
 
+
+        self.arrival_time = self.profiler.start()
+        self.token_times: list[float] = []
+        self.num_preemptions = 0
+
+
+        self.total_inflight_tokens = 0
+
     def __len__(self):
         return self.num_tokens
 
@@ -38,7 +72,14 @@ class Sequence:
 
     @property
     def is_finished(self):
-        return self.status == SequenceStatus.FINISHED
+        # return self.status == SequenceStatus.FINISHED
+        return self.status >= SequenceStatus.FINISHED_STOPPED
+
+
+    @property
+    def finish_reason(self) -> str | None:
+        return FINISH_REASONS.get(self.status)
+
 
     @property
     def num_completion_tokens(self):
@@ -54,7 +95,8 @@ class Sequence:
 
     @property
     def num_blocks(self):
-        return (self.num_tokens + self.block_size - 1) // self.block_size
+        # return (self.num_tokens + self.block_size - 1) // self.block_size
+        return (self.num_tokens + self.total_inflight_tokens + self.block_size - 1) // self.block_size
 
     @property
     def last_block_num_tokens(self):
@@ -68,6 +110,9 @@ class Sequence:
         self.token_ids.append(token_id)
         self.last_token = token_id
         self.num_tokens += 1
+
+
+        self.token_times.append(self.profiler.start())
 
     def __getstate__(self):
         last_state = self.last_token if not self.is_prefill else self.token_ids

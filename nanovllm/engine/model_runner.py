@@ -11,6 +11,8 @@ from nanovllm.layers.sampler import Sampler
 from nanovllm.utils.context import set_context, get_context, reset_context
 from nanovllm.utils.loader import load_model
 
+from nanovllm.utils.profiler import Profiler
+
 
 class ModelRunner:
 
@@ -22,6 +24,7 @@ class ModelRunner:
         self.world_size = config.tensor_parallel_size
         self.rank = rank
         self.event = event
+        self.profiler = Profiler()
 
         dist.init_process_group("nccl", "tcp://localhost:2333", world_size=self.world_size, rank=rank)
         torch.cuda.set_device(rank)
@@ -31,6 +34,9 @@ class ModelRunner:
         self.model = Qwen3ForCausalLM(hf_config)
         load_model(self.model, config.model)
         self.sampler = Sampler()
+
+        self.cuda_events = [torch.cuda.Event(enable_timing=True) for _ in range(3)]
+
         self.warmup_model()
         self.allocate_kv_cache()
         if not self.enforce_eager:
@@ -46,6 +52,7 @@ class ModelRunner:
                 dist.barrier()
                 self.shm = SharedMemory(name="nanovllm")
                 self.loop()
+
 
     def exit(self):
         if self.world_size > 1:
@@ -212,11 +219,53 @@ class ModelRunner:
             return self.model.compute_logits(graph_vars["outputs"][:bs])
 
     def run(self, seqs: list[Sequence], is_prefill: bool) -> list[int]:
+
+        t0 = self.profiler.start()
+        phase = "prefill" if is_prefill else "decode"
+
         input_ids, positions = self.prepare_prefill(seqs) if is_prefill else self.prepare_decode(seqs)
+        t1 = self.profiler.start()
+        
         temperatures = self.prepare_sample(seqs) if self.rank == 0 else None
+        # add by self start
+        ev_forward, ev_sample, ev_end = self.cuda_events
+        t2 = self.profiler.start()
+        ev_forward.record()
+        # add by self finish
+        
         logits = self.run_model(input_ids, positions, is_prefill)
-        token_ids = self.sampler(logits, temperatures).tolist() if self.rank == 0 else None
+        # add by self start
+        t3 = self.profiler.start()
+        ev_sample.record()
+        # add by self finish
+
+        # token_ids = self.sampler(logits, temperatures).tolist() if self.rank == 0 else None
+
+        token_ids = None
+        if self.rank == 0:
+            sampled = self.sampler(logits, temperatures)
+            ev_end.record()
+            token_ids = sampled.tolist()
+            t4 = self.profiler.start()
+            self.last_timing = dict(
+                cpu_prepare = t1 - t0,
+                cpu_launch  = t2 - t1,
+                cpu_sample_wait =  t3 - t2,
+                gpu_forward = ev_forward.elapsed_time(ev_sample) / 1000,
+                gpu_sample = ev_sample.elapsed_time(ev_end) / 1000,
+            )
+
+
+
         reset_context()
+
+        # self.profiler.stop(f"{phase}.prepare_input_ms", t0)
+        # self.profiler.stop(f"{phase}.prepare_sample_ms", t1)
+        # self.profiler.stop(f"{phase}.run_model_wall_ms", t2)
+        # self.profiler.stop(f"{phase}.sampling_wall_ms", t3)
+
+        # StepRecord
+
         return token_ids
 
     @torch.inference_mode()
@@ -255,3 +304,4 @@ class ModelRunner:
             block_tables=block_tables,
             outputs=outputs,
         )
+    

@@ -195,3 +195,12 @@ cython_debug/
 .cursorindexingignore
 # bench outputs (traces, reports)
 out/
+
+# custom ignore dir
+.modalout
+run-modal-bench.bat
+run_test.sh
+bat-modal-exec.bat
+modal-exec.sh
+
+bench/

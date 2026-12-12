@@ -24,6 +24,7 @@ Pull it back with:
 import os
 import shutil
 import subprocess
+from pathlib import Path
 
 import modal
 
@@ -33,11 +34,12 @@ OUT = "/root/out"
 GPU = os.environ.get("GPU", "L4")
 TIMEOUT_MIN = int(os.environ.get("TIMEOUT_MIN", "20"))
 
+
 image = (
     modal.Image.debian_slim(python_version="3.11")
     .apt_install("build-essential", "wget")  # triton compiles its launcher with gcc
     .run_commands(  # Nsight Systems CLI from NVIDIA's CUDA repo, for kernel-level timelines
-        "wget -qO /tmp/cuda-keyring.deb https://developer.download.nvidia.com/compute/cuda/repos/debian12/x86_64/cuda-keyring_1.1-1_all.deb",
+        "wget -qO /tmp/cuda-keyring.deb https://developer.download.nvidia.com/compute/cuda/repos/debian13/x86_64/cuda-keyring_1.1-1_all.deb",
         "dpkg -i /tmp/cuda-keyring.deb && apt-get update && apt-get install -y --no-install-recommends nsight-systems-2026.3.2",
         "ln -sf $(ls -d /opt/nvidia/nsight-systems/*/bin/nsys | head -1) /usr/local/bin/nsys",
     )
@@ -46,16 +48,25 @@ image = (
         "https://github.com/Dao-AILab/flash-attention/releases/download/v2.7.4.post1/"
         "flash_attn-2.7.4.post1+cu12torch2.6cxx11abiFALSE-cp311-cp311-linux_x86_64.whl"
     )
-    .add_local_dir(".", REPO, ignore=["reference", ".git", "**/__pycache__", "out", ".venv"])
+    .add_local_dir(".", REPO, ignore=["reference", ".git", "**/__pycache__", "out", ".venv", ".modalout"])
+    # .add_local_dir(LOCAL_PROJECT_ROOT, REPO, ignore=["reference", ".git", "**/__pycache__", "out", ".venv"])
+    # 关键：将本地包加入镜像
+    .add_local_python_source("nanovllm")
+    .add_local_python_source("bench")
 )
 
 app = modal.App("nanovllm2deepinfer", image=image)
+
+
 models = modal.Volume.from_name("hf-models", create_if_missing=True)
 outputs = modal.Volume.from_name("nanovllm-out", create_if_missing=True)
 
 
 @app.function(gpu=GPU, volumes={MODELS: models, OUT: outputs}, timeout=TIMEOUT_MIN * 60)
 def run(cmd: str, model: str):
+
+    # print(f"#####工作目录: {LOCAL_PROJECT_ROOT}", flush=True)
+
     repo = model if "/" in model else f"Qwen/{model}"  # bare names are Qwen models, as before
     path = os.path.join(MODELS, repo.split("/")[-1])
     if not os.path.exists(os.path.join(path, "config.json")):
@@ -66,6 +77,7 @@ def run(cmd: str, model: str):
         subprocess.run(cmd, shell=True, cwd=REPO, check=True)
     finally:  # keep partial outputs of a failed run too
         if os.path.isdir(os.path.join(REPO, "out")):
+            print("===============current exec copy to nanovllm-out")
             shutil.copytree(os.path.join(REPO, "out"), OUT, dirs_exist_ok=True)
             outputs.commit()
 

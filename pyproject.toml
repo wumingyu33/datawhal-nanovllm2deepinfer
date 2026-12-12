@@ -35,3 +35,9 @@ extend-exclude = ["reference"]
 
 [tool.pyright]
 exclude = ["reference", "**/__pycache__"]
+
+
+[tool.uv]
+required-environments = [
+    "sys_platform == 'win32' and platform_machine == 'AMD64'",
+]
