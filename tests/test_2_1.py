@@ -169,18 +169,9 @@ def test_abort_running():
     """Doc test 3: gone from the next step, its blocks come back."""
     engine = make_engine(num_blocks=16)
     seqs = [add(engine, 300, max_tokens=32) for _ in range(3)]
-    print(f"##############print execute engine.add() start")
-    for seq in seqs:
-        print(f"seq: seq_id= {seq.seq_id}, status={seq.status}")
-    print(f"##############print execute engine.add() finish")
 
     for _ in range(5):
         engine.step()
-    
-    print(f"##############print execute engine.step() start")
-    for seq in seqs:
-        print(f"seq: seq_id= {seq.seq_id}, status={seq.status}")
-    print(f"##############print execute engine.step() finish")   
     
     victim = seqs[1]
     tokens_before = victim.num_tokens
@@ -188,22 +179,10 @@ def test_abort_running():
     assert victim.status == SequenceStatus.FINISHED_ABORTED
     assert victim in engine.scheduler.running, "abort only marks; the queue is cleaned by schedule()"
     assert victim.block_table, "abort only marks; blocks are freed by step()"
-    
-    # run()中调用schedule(self)该方法首先会执行清除self.running, self.waiting中finish的qen，
-    # 导致处于abort的qen无法获取reason
     reasons, scheduled = run(engine)
-
-    print(f"##############print after execute engine.abort_request() start")
-    for seq in seqs:
-        print(f"seq: seq_id= {seq.seq_id}, status={seq.status}")
-    print(f"##############print after execute engine.abort_request() finish")   
 
     assert all(victim.seq_id not in ids for ids in scheduled)
     assert not victim.block_table and victim.num_tokens == tokens_before
-    print(f"##############print reasons start")
-    for reason in reasons:
-        print(f"reason: {reason}")
-    print(f"##############print reasons finish")
     assert reasons[victim.seq_id] == "abort"
     assert all(reasons[s.seq_id] == "length" for s in (seqs[0], seqs[2]))
 
